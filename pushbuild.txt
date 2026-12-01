@@ -1,3 +1,4 @@
 # One line per release: append what changed and the CI cuts the next tag.
 First release: bans by SteamID and IP with durations and reasons in SQLite or MySQL, checked on connect, with sm_ban, sm_banip, sm_addban, sm_unban and sm_baninfo.
 Commands are named without sm_ (sm_ and s2m_ still work on the console); a name the engine has is sm_<name> on the console and !<name> in chat with Source2Mod v1.0.70+.
+Add optional CustomhudManager HUD ban menu and ban/unban toast notifications.

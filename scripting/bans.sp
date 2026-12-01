@@ -53,6 +53,7 @@
  */
 
 #include <source2mod/api>
+#include <customhudmanager>
 
 // Generated from plugin-metadata.json by tools/version_gen.py.
 #include "version_gen"
@@ -112,6 +113,15 @@ StringMap g_IpReasons;
 Source2ModTimer g_RefreshTimer;
 bool g_RefreshTimerRunning;
 
+bool g_HudLoaded;
+CustomHudMenu g_BanHudMenu[MAX_PLAYERS];
+int g_BanMenuTarget[MAX_PLAYERS];
+int g_BanMenuMinutes[MAX_PLAYERS];
+
+int g_BanDurations[] = { 10, 30, 60, 1440, 10080, 0 };
+char g_BanDurationLabels[6][] = { "10m", "30m", "1h", "1d", "1w", "Permanent" };
+char g_BanReasons[6][] = { "Cheating", "Griefing", "Toxic / Abuse", "Spam", "Exploiting", "Rule Violation" };
+
 public void OnPluginStart()
 {
 	Source2ModTranslations.LoadPhraseFile("common.phrases");
@@ -129,10 +139,49 @@ public void OnPluginStart()
 	RegisterBanCommand("addban", Cmd_AddBan, PERM_BAN);
 	RegisterBanCommand("unban", Cmd_Unban, PERM_UNBAN);
 	RegisterBanCommand("baninfo", Cmd_BanInfo, PERM_BAN);
+	RegisterBanCommand("banmenu", Cmd_BanMenu, PERM_BAN);
 
 	Source2ModHooks.Hook(HookPoint_ClientConnect, OnClientConnect, false);
 	Source2ModHooks.Hook(HookPoint_ClientConnected, OnClientConnected, true);
 	Source2ModHooks.Hook(HookPoint_ClientPutInServer, OnClientPutInServer, true);
+
+	g_HudLoaded = Source2ModNatives.LibraryExists("CustomHud");
+}
+
+public void OnPluginEnd()
+{
+	for (int i = 0; i < MAX_PLAYERS; i++)
+		CloseBanHudMenu(i);
+}
+
+public void OnLibraryAdded(const char[] name)
+{
+	if (Source2ModUtils.Equal(name, "CustomHud"))
+		g_HudLoaded = true;
+}
+
+public void OnLibraryRemoved(const char[] name)
+{
+	if (Source2ModUtils.Equal(name, "CustomHud"))
+	{
+		g_HudLoaded = false;
+		for (int i = 0; i < MAX_PLAYERS; i++)
+			g_BanHudMenu[i] = null;
+	}
+}
+
+bool HasHud()
+{
+	return g_HudLoaded && CustomHud.IsAvailable();
+}
+
+void CloseBanHudMenu(int slot)
+{
+	if (slot >= 0 && slot < MAX_PLAYERS && g_BanHudMenu[slot] != null)
+	{
+		delete g_BanHudMenu[slot];
+		g_BanHudMenu[slot] = null;
+	}
 }
 
 // The bare name, as Source2Mod plugins name their commands ("kick", "!kick").
@@ -718,6 +767,8 @@ void ShowBan(int admin, const char[] target, int minutes, const char[] reason)
 			Source2ModTranslations.FormatPhrase(text, sizeof(text), CPlayerSlot(i), reason[0] != '\0' ? "Activity Banned Reason" : "Activity Banned",
 				shownAdmin, target, duration, reason);
 			ChatTo(i, text);
+			if (HasHud() && !CCSPlayerController.FromSlot(CPlayerSlot(i)).IsBot())
+				CustomHud.ShowToast(CPlayerSlot(i), HudToast_Danger, "PLAYER BANNED", text, 5.0);
 		}
 	}
 
@@ -897,6 +948,12 @@ void ReadReason(Source2ModCommandArgs args, int from, char[] reason, int maxlen)
 
 public void Cmd_Ban(Source2ModCommandContext ctx, Source2ModCommandArgs args, bool post)
 {
+	if (CountArgs(args) == 0 && IsPlayer(ctx.GetPlayerSlot().Get()))
+	{
+		if (DbReady(ctx))
+			OpenBanPlayersMenu(ctx.GetPlayerSlot().Get());
+		return;
+	}
 	if (CountArgs(args) < 2)
 	{
 		Reply(ctx, "%t", "Ban Usage");
@@ -1161,6 +1218,12 @@ public void OnUnbanned(ISource2ModSQLQuery query, any data)
 		return;
 	}
 	ReplyLater(callerId, "%t", "Unbanned", typed, lifted);
+	if (HasHud() && callerId != CONSOLE_USERID)
+	{
+		CPlayerSlot cslot = Source2ModClients.FromUserId(callerId);
+		if (cslot.Get() >= 0 && IsPlayer(cslot.Get()))
+			CustomHud.ShowToast(cslot, HudToast_Success, "UNBANNED", typed, 4.0);
+	}
 
 	char adminName[MAX_NAME_LENGTH], adminSteamId[32];
 	GetCallerName(admin, adminName, sizeof(adminName));
@@ -1262,4 +1325,229 @@ public void OnBanInfo(ISource2ModSQLQuery query, any data)
 			ConsoleLater(callerId, line);
 		}
 	}
+}
+
+/* ============================================================================
+ *   Ban Menu (Panorama HUD with CenterHtmlMenu fallback)
+ * ========================================================================== */
+
+public void Cmd_BanMenu(Source2ModCommandContext ctx, Source2ModCommandArgs args, bool post)
+{
+	int slot = ctx.GetPlayerSlot().Get();
+	if (!IsPlayer(slot))
+	{
+		Reply(ctx, "%t", "Ban Usage");
+		return;
+	}
+	if (!DbReady(ctx))
+		return;
+	OpenBanPlayersMenu(slot);
+}
+
+void OpenBanPlayersMenu(int slot)
+{
+	if (HasHud())
+	{
+		CloseBanHudMenu(slot);
+		CustomHudMenu menu = new CustomHudMenu("BAN PLAYER");
+		menu.Position = HudMenu_Left;
+		menu.DimBackground = false;
+		menu.CaptureInput = false;
+		menu.CaptureWhenDead = true;
+
+		char name[MAX_NAME_LENGTH], label[192];
+		int count = 0;
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+		{
+			CCSPlayerController p = CCSPlayerController.FromSlot(CPlayerSlot(i));
+			if (p == NULL_ENTITY || p.IsBot())
+				continue;
+			p.GetPlayerName(name, sizeof(name));
+			bool immune = (i == slot) || !Source2ModPermissions.CanTarget(CPlayerSlot(slot), CPlayerSlot(i));
+			int team = p.GetTeam();
+			Source2ModApi.Format(label, sizeof(label), "%s\n%s", name, immune ? "IMMUNE" : (team == CS_TEAM_CT ? "CT" : (team == CS_TEAM_T ? "T" : "SPEC")));
+			menu.AddOption(label, HudBan_Player, Source2ModClients.GetUserId(CPlayerSlot(i)), immune);
+			count++;
+		}
+		if (count == 0)
+			menu.AddOption("No players available", HudBan_Player, -1, true);
+		g_BanHudMenu[slot] = menu;
+		menu.Open(CPlayerSlot(slot));
+		return;
+	}
+
+	CenterHtmlMenu menu = new CenterHtmlMenu("Ban Player");
+	menu.PostSelect = PostSelect_Close;
+	menu.OnEnd(BanMenu_End);
+	char name[MAX_NAME_LENGTH];
+	int count = 0;
+	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+	{
+		CCSPlayerController p = CCSPlayerController.FromSlot(CPlayerSlot(i));
+		if (p == NULL_ENTITY || p.IsBot())
+			continue;
+		p.GetPlayerName(name, sizeof(name));
+		bool immune = (i == slot) || !Source2ModPermissions.CanTarget(CPlayerSlot(slot), CPlayerSlot(i));
+		menu.AddMenuOption(name, HtmlBan_Player, Source2ModClients.GetUserId(CPlayerSlot(i)), immune);
+		count++;
+	}
+	if (count == 0)
+		menu.AddMenuOption("No players available", HtmlBan_Player, -1, true);
+	Source2ModMenus.OpenCenterHtmlMenu(CCSPlayerController.FromSlot(CPlayerSlot(slot)), menu);
+}
+
+public void BanMenu_End(CCSPlayerController player, CenterHtmlMenu menu, CenterHtmlMenuEnd reason)
+{
+	delete menu;
+}
+
+public void HudBan_Player(CCSPlayerController player, CustomHudMenu menu, int option, any data)
+{
+	int slot = player.GetSlot();
+	if (data < 0)
+	{
+		CloseBanHudMenu(slot);
+		return;
+	}
+	g_BanMenuTarget[slot] = data;
+	Source2ModScheduler.NextFrame(Task_OpenBanDuration, Source2ModClients.GetUserId(CPlayerSlot(slot)));
+}
+
+public void HtmlBan_Player(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)
+{
+	int slot = player.GetSlot();
+	if (data < 0)
+		return;
+	g_BanMenuTarget[slot] = data;
+	Source2ModScheduler.NextFrame(Task_OpenBanDuration, Source2ModClients.GetUserId(CPlayerSlot(slot)));
+}
+
+public void Task_OpenBanDuration(any userId)
+{
+	CPlayerSlot s = Source2ModClients.FromUserId(userId);
+	if (s.Get() >= 0 && IsPlayer(s.Get()))
+		OpenBanDurationMenu(s.Get());
+}
+
+void OpenBanDurationMenu(int slot)
+{
+	bool canPerm = Source2ModPermissions.PlayerHasPermission(CPlayerSlot(slot), PERM_PERMANENT);
+	if (HasHud())
+	{
+		CloseBanHudMenu(slot);
+		CustomHudMenu menu = new CustomHudMenu("BAN DURATION");
+		menu.Position = HudMenu_Left;
+		menu.Grid = true;
+		menu.DimBackground = false;
+		menu.CaptureInput = false;
+		menu.CaptureWhenDead = true;
+		char label[48];
+		for (int i = 0; i < sizeof(g_BanDurations); i++)
+		{
+			bool disabled = (g_BanDurations[i] == 0 && !canPerm);
+			Source2ModApi.Format(label, sizeof(label), "%s\n%s", g_BanDurationLabels[i], g_BanDurations[i] == 0 ? "FOREVER" : "DURATION");
+			menu.AddOption(label, HudBan_Duration, g_BanDurations[i], disabled);
+		}
+		g_BanHudMenu[slot] = menu;
+		menu.Open(CPlayerSlot(slot));
+		return;
+	}
+
+	CenterHtmlMenu menu = new CenterHtmlMenu("Ban Duration");
+	menu.PostSelect = PostSelect_Close;
+	menu.OnEnd(BanMenu_End);
+	for (int i = 0; i < sizeof(g_BanDurations); i++)
+		menu.AddMenuOption(g_BanDurationLabels[i], HtmlBan_Duration, g_BanDurations[i], g_BanDurations[i] == 0 && !canPerm);
+	Source2ModMenus.OpenCenterHtmlMenu(CCSPlayerController.FromSlot(CPlayerSlot(slot)), menu);
+}
+
+public void HudBan_Duration(CCSPlayerController player, CustomHudMenu menu, int option, any data)
+{
+	int slot = player.GetSlot();
+	g_BanMenuMinutes[slot] = data;
+	Source2ModScheduler.NextFrame(Task_OpenBanReason, Source2ModClients.GetUserId(CPlayerSlot(slot)));
+}
+
+public void HtmlBan_Duration(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)
+{
+	int slot = player.GetSlot();
+	g_BanMenuMinutes[slot] = data;
+	Source2ModScheduler.NextFrame(Task_OpenBanReason, Source2ModClients.GetUserId(CPlayerSlot(slot)));
+}
+
+public void Task_OpenBanReason(any userId)
+{
+	CPlayerSlot s = Source2ModClients.FromUserId(userId);
+	if (s.Get() >= 0 && IsPlayer(s.Get()))
+		OpenBanReasonMenu(s.Get());
+}
+
+void OpenBanReasonMenu(int slot)
+{
+	if (HasHud())
+	{
+		CloseBanHudMenu(slot);
+		CustomHudMenu menu = new CustomHudMenu("BAN REASON");
+		menu.Position = HudMenu_Left;
+		menu.DimBackground = false;
+		menu.CaptureInput = false;
+		menu.CaptureWhenDead = true;
+		char label[64];
+		for (int i = 0; i < sizeof(g_BanReasons); i++)
+		{
+			Source2ModApi.Format(label, sizeof(label), "%s\nREASON", g_BanReasons[i]);
+			menu.AddOption(label, HudBan_Reason, i);
+		}
+		g_BanHudMenu[slot] = menu;
+		menu.Open(CPlayerSlot(slot));
+		return;
+	}
+
+	CenterHtmlMenu menu = new CenterHtmlMenu("Ban Reason");
+	menu.PostSelect = PostSelect_Close;
+	menu.OnEnd(BanMenu_End);
+	for (int i = 0; i < sizeof(g_BanReasons); i++)
+		menu.AddMenuOption(g_BanReasons[i], HtmlBan_Reason, i);
+	Source2ModMenus.OpenCenterHtmlMenu(CCSPlayerController.FromSlot(CPlayerSlot(slot)), menu);
+}
+
+public void HudBan_Reason(CCSPlayerController player, CustomHudMenu menu, int option, any data)
+{
+	int slot = player.GetSlot();
+	CloseBanHudMenu(slot);
+	ExecuteMenuBan(slot, data);
+}
+
+public void HtmlBan_Reason(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)
+{
+	ExecuteMenuBan(player.GetSlot(), data);
+}
+
+void ExecuteMenuBan(int admin, int reasonIndex)
+{
+	if (!g_DbReady || !Source2ModPermissions.PlayerHasPermission(CPlayerSlot(admin), PERM_BAN))
+		return;
+	int minutes = g_BanMenuMinutes[admin];
+	if (minutes == 0 && !Source2ModPermissions.PlayerHasPermission(CPlayerSlot(admin), PERM_PERMANENT))
+		return;
+
+	CPlayerSlot target = Source2ModClients.FromUserId(g_BanMenuTarget[admin]);
+	if (target.Get() < 0 || !IsPlayer(target.Get()))
+		return;
+	if (target.Get() != admin && !Source2ModPermissions.CanTarget(CPlayerSlot(admin), target))
+		return;
+
+	char steamId[32], name[MAX_NAME_LENGTH], reason[64];
+	Source2ModClients.GetAuthId(target, AuthIdForm_SteamID64, steamId, sizeof(steamId), false);
+	if (steamId[0] == '\0')
+		return;
+	CServerSideClient(target).GetName(name, sizeof(name));
+	if (reasonIndex >= 0 && reasonIndex < sizeof(g_BanReasons))
+		Source2ModUtils.Copy(reason, sizeof(reason), g_BanReasons[reasonIndex]);
+	else
+		reason[0] = '\0';
+
+	StoreBan(admin, steamId, "", name, minutes, reason);
+	ShowBan(admin, name, minutes, reason);
+	KickBanned(target.Get(), minutes == 0 ? 0 : Source2ModUtils.GetTime() + minutes * 60, reason);
 }
