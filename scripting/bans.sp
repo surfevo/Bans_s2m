@@ -92,6 +92,9 @@ enum struct Settings
 	int refreshSeconds;     // how often the active bans are read again
 	bool activityEnabled;
 	bool activityNames;
+	bool hudEnabled;        // master toggle for CustomhudManager integration
+	bool hudMenu;           // use Panorama HUD for !banmenu (false: CenterHtmlMenu)
+	bool hudToasts;         // show ban/unban notifications via Panorama toasts
 }
 
 Settings g_Settings;
@@ -148,6 +151,7 @@ public void OnPluginStart()
 	Source2ModHooks.Hook(HookPoint_ClientPutInServer, OnClientPutInServer, true);
 
 	g_HudLoaded = Source2ModNatives.LibraryExists("CustomHud");
+	Source2ModApi.Log("[Bans] Loaded (CustomHud library=%s, hud=%s, menu=%s)", g_HudLoaded ? "present" : "absent", g_Settings.hudEnabled ? "enabled" : "disabled", g_Settings.hudMenu ? "panorama" : "html");
 }
 
 public void OnPluginEnd()
@@ -159,7 +163,10 @@ public void OnPluginEnd()
 public void OnLibraryAdded(const char[] name)
 {
 	if (Source2ModUtils.Equal(name, "CustomHud"))
+	{
 		g_HudLoaded = true;
+		Source2ModApi.Log("[Bans] CustomHud library detected; Panorama ban menu/toasts active");
+	}
 }
 
 public void OnLibraryRemoved(const char[] name)
@@ -169,12 +176,13 @@ public void OnLibraryRemoved(const char[] name)
 		g_HudLoaded = false;
 		for (int i = 0; i < MAX_PLAYERS; i++)
 			g_BanHudMenu[i] = null;
+		Source2ModApi.Log("[Bans] CustomHud library removed; falling back to CenterHtmlMenu");
 	}
 }
 
 bool HasHud()
 {
-	return g_HudLoaded && CustomHud.IsAvailable();
+	return g_Settings.hudEnabled && g_HudLoaded && CustomHud.IsAvailable();
 }
 
 void CloseBanHudMenu(int slot)
@@ -224,6 +232,9 @@ void RegisterConfig()
 	defaults.AddInt("RefreshSeconds", 60, "How often the active bans are read from the database again (bans of other servers sharing it)");
 	defaults.AddBool("/Activity/Enabled", true, "Tell everybody in chat who was banned");
 	defaults.AddBool("/Activity/ShowNames", true, "Name the admin in it (false: \"ADMIN\")");
+	defaults.AddBool("/Hud/Enabled", true, "Enable optional CustomhudManager integration");
+	defaults.AddBool("/Hud/Menu", true, "Use Panorama HUD for !banmenu (false: CenterHtmlMenu)");
+	defaults.AddBool("/Hud/Toasts", true, "Show ban and unban notifications as Panorama toast cards");
 
 	// The handle lives as long as the plugin; OnConfig gets it on every reload.
 	defaults.Register("config", OnConfig);
@@ -241,6 +252,9 @@ public void OnConfig(Source2ModConfig config, ConfigChange reason)
 	g_Settings.refreshSeconds = Clamp(CfgInt(config, "/RefreshSeconds", 60), 10, 3600);
 	g_Settings.activityEnabled = CfgBool(config, "/Activity/Enabled", true);
 	g_Settings.activityNames = CfgBool(config, "/Activity/ShowNames", true);
+	g_Settings.hudEnabled = CfgBool(config, "/Hud/Enabled", true);
+	g_Settings.hudMenu = CfgBool(config, "/Hud/Menu", true);
+	g_Settings.hudToasts = CfgBool(config, "/Hud/Toasts", true);
 
 	// Another database: connect to it. The same one: only the timer changes.
 	if (g_Db == null || !Source2ModUtils.Equal(g_DbName, g_Settings.database))
@@ -769,8 +783,12 @@ void ShowBan(int admin, const char[] target, int minutes, const char[] reason)
 			Source2ModTranslations.FormatPhrase(text, sizeof(text), CPlayerSlot(i), reason[0] != '\0' ? "Activity Banned Reason" : "Activity Banned",
 				shownAdmin, target, duration, reason);
 			ChatTo(i, text);
-			if (HasHud() && !CCSPlayerController.FromSlot(CPlayerSlot(i)).IsBot())
-				CustomHud.ShowToast(CPlayerSlot(i), HudToast_Danger, "PLAYER BANNED", text, 5.0);
+			if (HasHud() && g_Settings.hudToasts)
+			{
+				CCSPlayerController targetCtrl = CCSPlayerController.FromSlot(CPlayerSlot(i));
+				if (targetCtrl != NULL_ENTITY && !targetCtrl.IsBot())
+					CustomHud.ShowToast(CPlayerSlot(i), HudToast_Danger, "PLAYER BANNED", text, 5.0);
+			}
 		}
 	}
 
@@ -1220,7 +1238,7 @@ public void OnUnbanned(ISource2ModSQLQuery query, any data)
 		return;
 	}
 	ReplyLater(callerId, "%t", "Unbanned", typed, lifted);
-	if (HasHud() && callerId != CONSOLE_USERID)
+	if (HasHud() && g_Settings.hudToasts && callerId != CONSOLE_USERID)
 	{
 		CPlayerSlot cslot = Source2ModClients.FromUserId(callerId);
 		if (cslot.Get() >= 0 && IsPlayer(cslot.Get()))
@@ -1348,7 +1366,7 @@ public void Cmd_BanMenu(Source2ModCommandContext ctx, Source2ModCommandArgs args
 
 void OpenBanPlayersMenu(int slot)
 {
-	if (HasHud())
+	if (HasHud() && g_Settings.hudMenu)
 	{
 		CloseBanHudMenu(slot);
 		CustomHudMenu menu = new CustomHudMenu("BAN PLAYER");
